@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Local Text Encryptor</title>
+  <style>
+    :root { font-family: system-ui, -apple-system, sans-serif; color-scheme: light dark; }
+    body { max-width: 640px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+    h1 { font-size: 1.35rem; margin-bottom: 1rem; }
+    textarea, input[type="password"], input[type="text"] {
+      width: 100%; box-sizing: border-box; padding: 0.6rem; font: inherit;
+      border: 1px solid #8884; border-radius: 6px; background: transparent;
+    }
+    textarea { min-height: 110px; resize: vertical; }
+    .row { display: flex; gap: 0.5rem; margin: 0.75rem 0; align-items: center; flex-wrap: wrap; }
+    button {
+      padding: 0.5rem 1rem; font: inherit; border-radius: 6px; cursor: pointer;
+      border: 1px solid #8886; background: #2563eb; color: #fff; border-color: #2563eb;
+    }
+    button.secondary { background: transparent; color: inherit; border-color: #8886; }
+    details { margin-bottom: 1rem; padding: 0.75rem; border: 1px solid #8884; border-radius: 6px; }
+    summary { cursor: pointer; font-weight: 600; }
+    .settings-body { margin-top: 0.75rem; display: flex; flex-direction: column; gap: 0.5rem; }
+    .status { min-height: 1.4em; font-size: 0.9rem; margin: 0.25rem 0 0.75rem; }
+    .error { color: #dc2626; }
+    .ok { color: #16a34a; }
+    label.inline { display: flex; align-items: center; gap: 0.4rem; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <h1>Local Text Encryptor</h1>
+
+  <details id="settings">
+    <summary>Settings (Decryption / Encryption Word)</summary>
+    <div class="settings-body">
+      <label for="secret">Secret word (password):</label>
+      <input id="secret" type="password" placeholder="Enter your secret word..." autocomplete="off">
+      <label class="inline">
+        <input id="showSecret" type="checkbox"> Show secret word
+      </label>
+    </div>
+  </details>
+
+  <label for="input">Text to encrypt or decrypt:</label>
+  <textarea id="input" placeholder="Paste plain text to encrypt, or encrypted text to decrypt..."></textarea>
+
+  <div class="row">
+    <button id="encryptBtn" type="button">Encrypt</button>
+    <button id="decryptBtn" type="button" class="secondary">Decrypt</button>
+    <button id="copyBtn" type="button" class="secondary">Copy Output</button>
+  </div>
+
+  <div id="status" class="status" role="status" aria-live="polite"></div>
+
+  <label for="output">Output:</label>
+  <textarea id="output" readonly placeholder="Result will appear here..."></textarea>
+
+  <script>
+    const STORAGE_KEY = 'local-text-encryptor.secret';
+    const SALT_LEN = 16;
+    const IV_LEN = 12;
+    const PBKDF2_ITERATIONS = 100000;
+
+    const $ = (id) => document.getElementById(id);
+    const secretEl = $('secret');
+    const showSecretEl = $('showSecret');
+    const inputEl = $('input');
+    const outputEl = $('output');
+    const statusEl = $('status');
+    const settingsEl = $('settings');
+
+    // shortcut: secret word is saved in localStorage for convenience; clear it if sharing this browser profile.
+    secretEl.value = localStorage.getItem(STORAGE_KEY) || '';
+    if (!secretEl.value) settingsEl.open = true;
+
+    secretEl.addEventListener('input', () => {
+      localStorage.setItem(STORAGE_KEY, secretEl.value);
+    });
+
+    showSecretEl.addEventListener('change', () => {
+      secretEl.type = showSecretEl.checked ? 'text' : 'password';
+    });
+
+    function setStatus(msg, isError = false) {
+      statusEl.textContent = msg;
+      statusEl.className = 'status ' + (msg ? (isError ? 'error' : 'ok') : '');
+    }
+
+    function ensureCrypto() {
+      if (!window.crypto?.subtle) {
+        throw new Error('Web Crypto requires http://localhost (run start.bat instead of opening the file directly).');
+      }
+    }
+
+    async function deriveKey(password, salt) {
+      const enc = new TextEncoder();
+      const baseKey = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
+      return crypto.subtle.deriveKey(
+        { name: 'PBKDF2', salt, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
+        baseKey,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt', 'decrypt']
+      );
+    }
+
+    function toBase64(bytes) {
+      let bin = '';
+      for (const b of bytes) bin += String.fromCharCode(b);
+      return btoa(bin);
+    }
+
+    function fromBase64(str) {
+      const bin = atob(str.trim());
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    }
+
+    async function encryptText(plaintext, password) {
+      ensureCrypto();
+      if (!password) throw new Error('Set a secret word in Settings first.');
+      const salt = crypto.getRandomValues(new Uint8Array(SALT_LEN));
+      const iv = crypto.getRandomValues(new Uint8Array(IV_LEN));
+      const key = await deriveKey(password, salt);
+      const cipherBuf = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv },
+        key,
+        new TextEncoder().encode(plaintext)
+      );
+      const cipher = new Uint8Array(cipherBuf);
+      const packed = new Uint8Array(SALT_LEN + IV_LEN + cipher.length);
+      packed.set(salt, 0);
+      packed.set(iv, SALT_LEN);
+      packed.set(cipher, SALT_LEN + IV_LEN);
+      return toBase64(packed);
+    }
+
+    async function decryptText(encoded, password) {
+      ensureCrypto();
+      if (!password) throw new Error('Set a secret word in Settings first.');
+      const packed = fromBase64(encoded);
+      if (packed.length <= SALT_LEN + IV_LEN) throw new Error('Invalid encrypted text.');
+      const salt = packed.slice(0, SALT_LEN);
+      const iv = packed.slice(SALT_LEN, SALT_LEN + IV_LEN);
+      const cipher = packed.slice(SALT_LEN + IV_LEN);
+      const key = await deriveKey(password, salt);
+      const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher);
+      return new TextDecoder().decode(plainBuf);
+    }
+
+    $('encryptBtn').addEventListener('click', async () => {
+      try {
+        outputEl.value = await encryptText(inputEl.value, secretEl.value);
+        setStatus('Encrypted.');
+      } catch (err) {
+        setStatus(err.message || 'Encryption failed.', true);
+      }
+    });
+
+    $('decryptBtn').addEventListener('click', async () => {
+      try {
+        outputEl.value = await decryptText(inputEl.value, secretEl.value);
+        setStatus('Decrypted.');
+      } catch {
+        setStatus('Decryption failed: wrong secret word or invalid encrypted text.', true);
+      }
+    });
+
+    $('copyBtn').addEventListener('click', async () => {
+      if (!outputEl.value) return setStatus('Nothing to copy.', true);
+      await navigator.clipboard.writeText(outputEl.value);
+      setStatus('Copied output to clipboard.');
+    });
+
+    // Self-check runnable via ?test=1
+    async function runSelfTest() {
+      const sample = 'Hello, secret world! 123 🔐';
+      const pass = 'my-secret-word';
+      const enc1 = await encryptText(sample, pass);
+      const enc2 = await encryptText(sample, pass);
+      if (enc1 === enc2) throw new Error('Expected unique random salt/IV per encryption');
+      const dec = await decryptText(enc1, pass);
+      if (dec !== sample) throw new Error('Round-trip mismatch');
+      let failedWrongPass = false;
+      try { await decryptText(enc1, 'wrong-word'); } catch { failedWrongPass = true; }
+      if (!failedWrongPass) throw new Error('Wrong password should fail');
+      setStatus('Self-test passed.');
+    }
+
+    if (new URLSearchParams(location.search).has('test')) {
+      runSelfTest().catch((e) => setStatus('Self-test failed: ' + e.message, true));
+    }
+  </script>
+</body>
+</html>
